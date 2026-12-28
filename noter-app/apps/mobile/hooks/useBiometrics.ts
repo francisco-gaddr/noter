@@ -28,14 +28,16 @@ export const useBiometrics = () => {
   }, []);
 
   const authenticate = async (promptMessage: string = 'Verifiera din identitet'): Promise<BiometricAuthResult> => {
-    if (!isSupported) {
-      return { success: false, error: 'Biometri stöds ej på denna enhet.' };
-    }
-    if (!isEnrolled) {
-      return { success: false, error: 'Ingen biometri konfigurerad.' };
-    }
-
     try {
+      // Ask the OS now. The state above is still false in the render that a cold-start
+      // caller captured, which used to refuse the prompt before it was ever shown.
+      if (!(await LocalAuthentication.hasHardwareAsync())) {
+        return { success: false, error: 'Biometri stöds ej på denna enhet.' };
+      }
+      if (!(await LocalAuthentication.isEnrolledAsync())) {
+        return { success: false, error: 'Ingen biometri konfigurerad.' };
+      }
+
       const result = await LocalAuthentication.authenticateAsync({
         promptMessage,
         fallbackLabel: 'Använd lösenord',

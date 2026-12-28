@@ -18,6 +18,10 @@ const LOCK_TIMING_KEY = 'lockTiming';
 const FOLDER_IDLE_KEY = 'folderIdleLockMinutes';
 const LAST_BACKGROUND_KEY = 'lastBackgroundAt';
 
+// A system prompt can itself make the app inactive. Its return to active follows the
+// prompt's result closely, and must not open a new prompt right after the user cancelled.
+const PROMPT_RETURN_MS = 1000;
+
 const HOUR_MS = 60 * 60 * 1000;
 
 const LOCK_TIMINGS: readonly LockTiming[] = ['immediate', '5min', '15min', '30min', '1h', '3h', '6h', '12h'];
@@ -73,6 +77,13 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
   // (checkBiometrics) and the isLocked effect can both reach unlockApp(); without
   // this, the OS dialog could be requested twice in a row.
   const authInFlightRef = useRef(false);
+  const lastPromptEndedAtRef = useRef(0);
+  // True when the app left the foreground while our own prompt was open.
+  const leftDuringPromptRef = useRef(false);
+  // Latest values for the timer and AppState listener, which outlive a render.
+  const isLockedRef = useRef(isLocked);
+  isLockedRef.current = isLocked;
+  const unlockAppRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     isMounted.current = true;
@@ -121,7 +132,7 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
         if (!isMounted.current) return;
         
         // If already unlocked (e.g. by time check), don't prompt
-        if (!isLocked) {
+        if (!isLockedRef.current) {
              setChecking(false);
              return;
         }
@@ -136,8 +147,14 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
             return;
         }
 
+        // The OS refuses a prompt from the background; returning to the app opens it instead.
+        if (AppState.currentState === 'background') {
+            setChecking(false);
+            return;
+        }
+
         // Try to authenticate
-        unlockApp();
+        void unlockAppRef.current();
     }, 500);
   };
 
@@ -179,9 +196,11 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
       }
     } finally {
       authInFlightRef.current = false;
+      lastPromptEndedAtRef.current = Date.now();
       setChecking(false);
     }
   };
+  unlockAppRef.current = unlockApp;
 
   // AppState listener
   useEffect(() => {
@@ -190,6 +209,10 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
         appState.current.match(/inactive|background/) &&
         nextAppState === 'active'
       ) {
+        const leftDuringPrompt = leftDuringPromptRef.current;
+        leftDuringPromptRef.current = false;
+        const returnedFromPrompt =
+          authInFlightRef.current || Date.now() - lastPromptEndedAtRef.current < PROMPT_RETURN_MS;
         // Refresh the folder-idle threshold on every return to foreground so a change made in
         // Settings takes effect (independent of biometric hardware / the app-lock timing path).
         SecureStore.getItemAsync(FOLDER_IDLE_KEY)
@@ -199,6 +222,14 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
           if (!hasHardware) return;
           const isEnrolledNow = await LocalAuthentication.isEnrolledAsync();
           if (!isEnrolledNow) return;
+
+          // Already locked: isLocked does not change, so its effect cannot open the prompt.
+          if (isLockedRef.current) {
+            if (!returnedFromPrompt && AppState.currentState === 'active') void unlockAppRef.current();
+            return;
+          }
+          // Just unlocked by the prompt that caused this transition: do not lock again.
+          if (leftDuringPrompt) return;
 
           let timingToUse: LockTiming = lockTiming;
           try {
@@ -227,6 +258,7 @@ export const AppLock: React.FC<AppLockProps> = ({ children }) => {
 
       if (nextAppState.match(/inactive|background/)) {
         const now = Date.now();
+        leftDuringPromptRef.current = authInFlightRef.current;
         lastBackgroundAtRef.current = now;
         AsyncStorage.setItem(LAST_BACKGROUND_KEY, now.toString()).catch(() => {});
       }
